@@ -204,3 +204,78 @@ def test_endpoint_rejects_bad_zip_and_wrong_extension(client, uploader, tmp_path
     assert set(Path(UPLOAD_DIR).glob("*")) == before            # nothing left behind
     from api import database as db
     assert db.count_scans(uploader["uid"]) == 0
+
+
+# ── whole-study zips: the FLAIR series wins over a bigger non-FLAIR one ───────
+def _relabel_series(zip_in, zip_out, tag, description, uid_suffix):
+    """Copy a DICOM zip, giving every slice a SeriesDescription and a distinct SeriesInstanceUID."""
+    import pydicom
+    series_uid = pydicom.uid.generate_uid(prefix=f"1.2.826.0.1.3680043.8.498.{uid_suffix}.")   # ONE uid per series
+    with zipfile.ZipFile(zip_in) as src, zipfile.ZipFile(zip_out, "a") as dst:
+        for n in src.namelist():
+            if not n.endswith(".dcm"):
+                continue
+            ds = pydicom.dcmread(io.BytesIO(src.read(n)))
+            ds.SeriesDescription = description
+            ds.SeriesInstanceUID = series_uid
+            buf = io.BytesIO()
+            ds.save_as(buf)
+            dst.writestr(f"{tag}/{n.split('/')[-1]}", buf.getvalue())
+
+
+def test_flair_labelled_series_beats_larger_unlabelled_series(tmp_path):
+    big, _, _ = _vol(tmp_path, shape=(16, 16, 20), name="big.nii.gz")      # bigger, e.g. a T1
+    small, _, _ = _vol(tmp_path, shape=(16, 16, 10), name="small.nii.gz")  # smaller, the FLAIR
+    z = tmp_path / "study.zip"
+    _relabel_series(_to_dicom_zip(big, tmp_path, "big.zip"), z, "T1", "t1_mprage_sag", 1)
+    _relabel_series(_to_dicom_zip(small, tmp_path, "small.zip"), z, "FL", "t2_space_dark-fluid_sag", 2)
+    v = _convert(z, tmp_path / "o.nii.gz")
+    assert v["ok"] and v["slices"] == 10, v
+    assert v["series_in_zip"] == 2 and v["flair_labelled"] is True
+
+
+def test_unlabelled_multi_series_zip_falls_back_to_largest_and_says_so(tmp_path):
+    a, _, _ = _vol(tmp_path, shape=(16, 16, 20), name="a.nii.gz")
+    b, _, _ = _vol(tmp_path, shape=(16, 16, 10), name="b.nii.gz")
+    z = tmp_path / "study2.zip"
+    _relabel_series(_to_dicom_zip(a, tmp_path, "a.zip"), z, "A", "sequence one", 3)
+    _relabel_series(_to_dicom_zip(b, tmp_path, "b.zip"), z, "B", "sequence two", 4)
+    v = _convert(z, tmp_path / "o.nii.gz")
+    assert v["ok"] and v["slices"] == 20
+    assert v["series_in_zip"] == 2 and v["flair_labelled"] is False
+
+
+def test_endpoint_warns_when_zip_has_several_unlabelled_series(client, uploader, tmp_path):
+    a, _, _ = _vol(tmp_path, shape=(16, 16, 20), name="a.nii.gz")
+    b, _, _ = _vol(tmp_path, shape=(16, 16, 10), name="b.nii.gz")
+    z = tmp_path / "study3.zip"
+    _relabel_series(_to_dicom_zip(a, tmp_path, "a.zip"), z, "A", "sequence one", 5)
+    _relabel_series(_to_dicom_zip(b, tmp_path, "b.zip"), z, "B", "sequence two", 6)
+    r = _post(client, uploader, z, "study.zip")
+    assert r.status_code == 200, r.text
+    assert "none was labelled FLAIR" in (r.json()["dicom_note"] or "")
+
+
+def test_endpoint_has_no_note_for_a_single_series_zip(client, uploader, tmp_path):
+    nii, _, _ = _vol(tmp_path)
+    r = _post(client, uploader, _to_dicom_zip(nii, tmp_path), "one.zip")
+    assert r.status_code == 200 and r.json()["dicom_note"] is None
+
+
+# ── all three formats end up as the same kind of stored scan ─────────────────
+@pytest.mark.parametrize("kind", ["nii", "nii.gz", "dicom_zip"])
+def test_all_three_formats_are_accepted_and_stored_as_niftis(client, uploader, tmp_path, kind):
+    nii, arr, _ = _vol(tmp_path, name="src." + ("nii" if kind == "nii" else "nii.gz"))
+    if kind == "dicom_zip":
+        path, name = _to_dicom_zip(nii, tmp_path), "scan.zip"
+    else:
+        path, name = nii, "scan." + kind
+    r = _post(client, uploader, path, name)
+    assert r.status_code == 200, r.text
+    from api import database as db
+    from api.core import crypto
+    stored = db.get_scan(db.list_scans_for_user(uploader["uid"])[0]["id"])
+    plain = tmp_path / ("plain" + stored["suffix"])
+    crypto.decrypt_file(stored["file_path"], str(plain))
+    assert nib.load(str(plain)).shape == arr.shape
+    assert stored["suffix"] == (".nii" if kind == "nii" else ".nii.gz")

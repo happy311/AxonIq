@@ -15,7 +15,7 @@ from pathlib import Path
 from loguru import logger
 
 from api.core.config import MRI_JOB_STALE_MINUTES, RETENTION_DAYS, DELETED_SESSION_PURGE_DAYS
-from api.mri_engine.config import UPLOAD_DIR
+from api.mri_engine.config import UPLOAD_DIR, OUTPUT_DIR
 
 
 def _unlink_all(paths) -> None:
@@ -42,6 +42,7 @@ def run_startup() -> None:
     from api import database as db
     failed = db.fail_all_processing_mri_jobs()
     wiped = _sweep(UPLOAD_DIR, 0)
+    wiped += _sweep(OUTPUT_DIR, 0)                  # prediction masks/probabilities of earlier runs (derived patient data)
     _sweep(tempfile.gettempdir(), 0, "mricase_*")
     run_once()
     logger.info("[janitor] startup: {} orphaned job(s) failed, {} leftover upload file(s) removed", failed, wiped)
@@ -56,6 +57,7 @@ def run_once() -> None:
     _unlink_all(files)
     # upload staging: anything older than the stale-job window is orphaned by definition
     swept = _sweep(UPLOAD_DIR, MRI_JOB_STALE_MINUTES * 60 + 300)
+    swept += _sweep(OUTPUT_DIR, 3600)               # nothing reads these after the report is built
     swept += _sweep(tempfile.gettempdir(), 2 * 3600, "mricase_*")
     if stale or old_jobs or purged or swept:
         logger.info("[janitor] stale_jobs={} old_job_rows={} purged_sessions={} swept_files={}",

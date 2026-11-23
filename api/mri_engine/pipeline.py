@@ -18,7 +18,7 @@ from api.mri_engine.config import OUTPUT_DIR, MIN_COMPONENT_VOXELS
 from api.mri_engine.checkpoints import load_ensemble, CheckpointError
 from api.mri_engine.model import predict_volume_probs_multimod
 from api.mri_engine.preprocessing import (
-    decide_preprocess_steps, preprocess_flair_case, load_icbm152_template, run_skull_strip,
+    preprocess_flair_case, load_icbm152_template, run_skull_strip, template_nifti_affine,
 )
 from api.mri_engine.atlas import build_zone_atlas
 from api.mri_engine.postprocess import suppress_small_components, build_zone_report, build_report
@@ -99,8 +99,8 @@ def run_pipeline(flair_path: str, case_id: str) -> dict:
 
     print(f"\n{'='*60}\nCase {case_id}\n{'='*60}")
 
-    steps, inspect_info = decide_preprocess_steps(flair_path)
-    processed_arrs, brain_mask, template, spacing, norm_method_used = preprocess_flair_case(flair_path, steps)
+    pre = preprocess_flair_case(flair_path)
+    processed_arrs, template, spacing, pre_info = pre.arrays, pre.template, pre.spacing, pre.info
 
     # Serialize the actual model forward passes — preprocessing (registration,
     # skull-strip) for other in-flight cases can still proceed while this waits.
@@ -122,13 +122,16 @@ def run_pipeline(flair_path: str, case_id: str) -> dict:
               f"returning lesion totals without a by-zone breakdown.")
         regions = []
 
-    report = build_report(case_id, pred_mask, regions, spacing, inspect_info,
-                           norm_method_used, n_models=len(_loaded_models))
+    report = build_report(case_id, pred_mask, regions, spacing, pre_info, n_models=len(_loaded_models))
 
     case_out_dir = os.path.join(OUTPUT_DIR, case_id)
     os.makedirs(case_out_dir, exist_ok=True)
     import nibabel as nib
-    affine = np.diag([-1, 1, 1, 1])  # template-space identity-ish affine
+    from api.mri_engine import config as _cfg
+    # Outputs live on the template grid, so use the template's own affine when the model grid equals it.
+    affine = template_nifti_affine() if tuple(template.shape) == tuple(_cfg.TARGET_SHAPE) else None
+    if affine is None:
+        affine = np.diag([-1, 1, 1, 1])          # placeholder (grid differs from the template, or not cached)
     mask_path = os.path.join(case_out_dir, f"{case_id}_prediction_mask.nii.gz")
     prob_path = os.path.join(case_out_dir, f"{case_id}_prediction_probability.nii.gz")
     nib.save(nib.Nifti1Image(pred_mask, affine), mask_path)

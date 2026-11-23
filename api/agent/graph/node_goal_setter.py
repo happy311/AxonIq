@@ -97,6 +97,7 @@ _MRI_UPLOAD_INTENTS = [
     "want to upload", "want to submit",
     "my mri scan", "my brain mri", "my mri files",
     "nifti file", "nii.gz", ".nii",
+    "dicom", "dicom zip", "dicom files", "dicom folder", "upload my dicom",
     "can i upload", "how do i upload", "how to upload",
     "mri button",
     "i got my mri", "i have my mri", "i got my scan",

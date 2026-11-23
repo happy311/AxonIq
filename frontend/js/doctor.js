@@ -157,5 +157,5 @@ function renderMri(scans) {
           <span style="font-size:12px;color:var(--muted)"> lesions ${s.lesion_count ?? '—'}</span></td>
       <td>${esc(fmtMB(s.size_bytes))}</td>
       <td><a class="dl-btn" href="/doctor/mri/${num(s.id)}/download" download>⬇ DICOM (.zip)</a></td></tr>`).join('')}</tbody></table>
-    <p class="hint">Downloads are DICOM series converted from the patient's uploaded NIfTI. Each download is logged.</p>`;
+    <p class="hint">Downloads are DICOM series (converted from the patient's uploaded NIfTI, or from their DICOM zip after it was converted to NIfTI). Each download is logged.</p>`;
 }

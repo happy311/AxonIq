@@ -44,7 +44,7 @@ _UPLOAD_RETRY_MSG = (
 _NO_MRI_RECEIVED_MSG = (
     "I don't see any MRI files or a radiology report yet.\n\n"
     "To continue please either:\n"
-    "• Upload your **FLAIR** NIfTI file (.nii / .nii.gz) using the MRI button, or\n"
+    "• Upload your **FLAIR** scan using the MRI button — a NIfTI file (.nii / .nii.gz) or a .zip of DICOM slices — or\n"
     "• Paste the key findings from your radiologist's written report directly into the chat."
 )
 
@@ -62,8 +62,8 @@ _RECHECK_STILL_PROCESSING_MSG = (
 
 _RECHECK_NO_CASE_MSG = (
     "I don't have a scan on file to check — I don't see a case ID for this "
-    "session. Please upload your FLAIR NIfTI file (.nii or .nii.gz) using the "
-    "MRI button, or paste your radiologist's written report."
+    "session. Please upload your FLAIR scan (NIfTI .nii / .nii.gz, or a .zip of DICOM slices) "
+    "using the MRI button, or paste your radiologist's written report."
 )
 
 _RECHECK_FAILED_MSG = (

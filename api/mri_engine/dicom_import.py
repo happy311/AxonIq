@@ -8,8 +8,9 @@ Prints one JSON line: {"ok": true, "slices": N, "shape": [...]} or {"ok": false,
 
 Zip handling: nothing is ever extracted to disk and member names are never used as paths (no
 zip-slip); encrypted archives, too many entries, oversize members, absurd compression ratios and
-an unzipped total over the limit are all rejected. Only MR image series are accepted; the series
-with the most slices is converted. Compressed DICOM transfer syntaxes (JPEG etc.) need extra
+an unzipped total over the limit are all rejected. Only MR image series are accepted. If the zip
+holds several series (e.g. a whole study export) the one labelled FLAIR in its DICOM headers is
+converted; if none is labelled, the series with the most slices is. Compressed DICOM transfer syntaxes (JPEG etc.) need extra
 decoder plugins and are reported as unsupported rather than guessed at.
 """
 import io
@@ -22,6 +23,13 @@ MAX_ENTRIES = 5000
 MAX_MEMBER_BYTES = 128 * 1024 * 1024
 MAX_RATIO = 250            # per-member uncompressed/compressed for members > 1 MB
 MIN_SLICES = 8
+_FLAIR_WORDS = ("flair", "dark fluid", "dark-fluid", "darkfluid", "tirm")   # TIRM = Siemens' name for FLAIR
+
+
+def _flair_hint(hdr) -> bool:
+    """True if the series' own headers say it is a FLAIR sequence."""
+    txt = " ".join(str(getattr(hdr, a, "") or "") for a in ("SeriesDescription", "ProtocolName", "SequenceName")).lower()
+    return any(w in txt for w in _FLAIR_WORDS)
 
 
 class Reject(Exception):
@@ -96,10 +104,16 @@ def convert(zip_path: str, out_path: str, max_unzipped: int, max_dim: int, max_v
             series.setdefault(str(ds.SeriesInstanceUID), []).append((i, ds))
         if not series:
             raise Reject("no MR image slices found in the zip (is it a DICOM export of an MRI?)")
-        uid, items = max(series.items(), key=lambda kv: len(kv[1]))
-        # keep the dominant in-plane size
-        (rows, cols), _ = Counter((int(h.Rows), int(h.Columns)) for _, h in items).most_common(1)[0]
-        items = [(i, h) for i, h in items if (int(h.Rows), int(h.Columns)) == (rows, cols)]
+        # keep each series' dominant in-plane size, then choose ONE series
+        cands = {}
+        for uid_, its in series.items():
+            (r_, c_), _ = Counter((int(h.Rows), int(h.Columns)) for _, h in its).most_common(1)[0]
+            cands[uid_] = [(i, h) for i, h in its if (int(h.Rows), int(h.Columns)) == (r_, c_)]
+        pool = {u: its for u, its in cands.items() if len(its) >= MIN_SLICES} or cands
+        flair_pool = {u: its for u, its in pool.items() if _flair_hint(its[0][1])}
+        chosen = flair_pool or pool
+        uid, items = max(chosen.items(), key=lambda kv: len(kv[1]))
+        rows, cols = int(items[0][1].Rows), int(items[0][1].Columns)
         n = len(items)
         if n < MIN_SLICES:
             raise Reject(f"the largest series has only {n} slices; a 3D FLAIR volume is needed")
@@ -167,7 +181,8 @@ def convert(zip_path: str, out_path: str, max_unzipped: int, max_dim: int, max_v
         img.set_qform(A, code=1)
         img.set_sform(A, code=1)
         nib.save(img, out_path)
-        return {"slices": n, "shape": [int(s) for s in vol.shape]}
+        return {"slices": n, "shape": [int(s) for s in vol.shape],
+                "series_in_zip": len(series), "flair_labelled": bool(flair_pool)}
 
 
 def main() -> None:

@@ -117,6 +117,7 @@ def chat(
         "symptom_timeline":   new_timeline,
         "mri_report":         mri_report,
         "mri_results_ready":  mri_results_ready,
+        "goal":               result.get("goal"),     # which branch the goal-setter chose (debug/test aid; routes ignore it)
     }
 
 

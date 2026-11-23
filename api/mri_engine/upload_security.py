@@ -108,9 +108,10 @@ async def validate_in_sandbox(path: str) -> dict:
     return verdict
 
 
-async def convert_dicom_zip_in_sandbox(zip_path: str) -> tuple[str, int]:
+async def convert_dicom_zip_in_sandbox(zip_path: str) -> tuple[str, int, dict]:
     """Convert an uploaded zip of DICOM slices to a private .nii.gz (sandboxed subprocess).
-    On success the zip is deleted and (nifti_path, slice_count) returned. On any failure the partial
+    On success the zip is deleted and (nifti_path, slice_count, info) returned, where info holds
+    series_in_zip / flair_labelled so the caller can warn when a whole study was zipped. On any failure the partial
     output is removed and a 400 raised (the caller removes the zip)."""
     from api.core.config import MRI_CONVERT_MEM_MB, MRI_CONVERT_TIMEOUT_S
     out = _new_path(".nii.gz")
@@ -137,7 +138,10 @@ async def convert_dicom_zip_in_sandbox(zip_path: str) -> tuple[str, int]:
             logger.info("[upload] dicom zip rejected: {}", verdict.get("error"))
             raise HTTPException(status_code=400, detail=f"DICOM zip rejected: {verdict.get('error', 'invalid')}")
         Path(zip_path).unlink(missing_ok=True)          # original (may carry patient identity) is not kept
-        return out, int(verdict.get("slices", 0))
+        return out, int(verdict.get("slices", 0)), {
+            "series_in_zip": int(verdict.get("series_in_zip", 1)),
+            "flair_labelled": bool(verdict.get("flair_labelled", False)),
+        }
     except BaseException:
         Path(out).unlink(missing_ok=True)
         raise

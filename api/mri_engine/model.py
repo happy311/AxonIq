@@ -5,7 +5,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 import segmentation_models_pytorch as smp
 
-from api.mri_engine.config import STACK_HALF, CELL_MODALITIES, DEVICE
+from api.mri_engine.config import CELL_MODALITIES, DEVICE
+from api.mri_engine.slicing import stack_slices, slice_indices
 
 MODEL_ARCH_NAME = "smp_unet_resnet34_scse_imagenet"
 
@@ -28,7 +29,7 @@ class PaddedUnetWrapper(nn.Module):
         return out
 
 
-def build_model(in_channels, out_channels=1, encoder_name="resnet34", pretrained=True):
+def build_model(in_channels, out_channels=1, encoder_name="resnet34", pretrained=False):
     base = smp.Unet(
         encoder_name=encoder_name,
         encoder_weights="imagenet" if pretrained else None,
@@ -40,34 +41,20 @@ def build_model(in_channels, out_channels=1, encoder_name="resnet34", pretrained
     return PaddedUnetWrapper(base, multiple=32)
 
 
-def reslice_stack(volume, axis, center, half=STACK_HALF):
-    slicer = [slice(None)] * 3
-    slabs = []
-    for offset in range(-half, half + 1):
-        slicer[axis] = center + offset
-        slabs.append(volume[tuple(slicer)])
-    return np.stack(slabs, axis=0)
-
-
-def enumerate_slice_indices(volume_shape, axis, half=STACK_HALF):
-    n = volume_shape[axis]
-    return list(range(half, n - half))
-
-
 @torch.no_grad()
 def predict_volume_probs_multimod(model, mod_arrs: dict, axis, batch_size=16):
+    """Probability volume for ONE orientation. Every slice is predicted (edge-clamped stacks), like the
+    training notebook's ``predict_volume_probs``."""
     any_vol = next(iter(mod_arrs.values()))
-    prob_vol = np.zeros_like(any_vol, dtype=np.float32)
-    idxs = enumerate_slice_indices(any_vol.shape, axis)
+    prob_vol = np.zeros(any_vol.shape, dtype=np.float32)
+    idxs = list(slice_indices(any_vol.shape, axis))
+    view = np.moveaxis(prob_vol, axis, 0)               # writable view: view[s] is the slice at index s
     for start in range(0, len(idxs), batch_size):
         batch_idx = idxs[start:start + batch_size]
-        batch_stacks = []
-        for s in batch_idx:
-            stacks = [reslice_stack(mod_arrs[m], axis, s) for m in CELL_MODALITIES]
-            batch_stacks.append(np.concatenate(stacks, axis=0))
-        x = torch.from_numpy(np.stack(batch_stacks, axis=0).astype(np.float32)).to(DEVICE)
-        probs = torch.sigmoid(model(x)).cpu().numpy()[:, 0]
-        for b, s in enumerate(batch_idx):
-            slicer = [slice(None)] * 3; slicer[axis] = s
-            prob_vol[tuple(slicer)] = probs[b]
+        x = np.stack([
+            np.concatenate([stack_slices(mod_arrs[m], axis, s) for m in CELL_MODALITIES], axis=0)
+            for s in batch_idx
+        ], axis=0)
+        probs = torch.sigmoid(model(torch.from_numpy(x).to(DEVICE)).float()).cpu().numpy()[:, 0]
+        view[batch_idx[0]:batch_idx[-1] + 1] = probs
     return prob_vol

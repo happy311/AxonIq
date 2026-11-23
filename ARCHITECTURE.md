@@ -162,9 +162,10 @@ cuts:
 | File | Ported from (notebook cell) | Responsibility |
 |------|------------------------------|-----------------|
 | `config.py` | cell 5 | constants, paths, env vars |
-| `preprocessing.py` | cells 7, 9, 11 | registration, skull-strip, normalization, auto-detect |
+| `preprocessing.py` | training notebook `01_preprocessing_v2_flair_only` (`_chain_core`) | N4 → native FLAIR skull-strip → Affine registration to MNI152NLin6Asym → mask / clip / WhiteStripe → crop (numerically checked against the notebook in `tests/`) |
+| `slicing.py` | training notebook `stack_slices` | edge-clamped 2.5-D slice stacks (torch-free) |
 | `model.py` | cell 13 | U-Net architecture + slice-ensemble inference |
-| `checkpoints.py` | cell 15 (stricter) | loads exactly 3 checkpoints, one per orientation |
+| `checkpoints.py` | cell 15 (stricter) | loads exactly 3 SHA-256-pinned checkpoints, one per orientation (`scripts/convert_checkpoints.py` produces them from the notebook's `best.pt` files) |
 | `atlas.py` | cell 17 | Harvard-Oxford/AAL zone atlas (+ heuristic fallback) |
 | `postprocess.py` | cell 19 | small-component filtering, report building |
 | `pipeline.py` | cell 21, 23 | `run_pipeline()` orchestrator + startup warm-up |

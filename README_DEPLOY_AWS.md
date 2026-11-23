@@ -6,8 +6,9 @@ no tunnel. CPU-only inference, 3-checkpoint ensemble (one per orientation).
 
 ## 0. Before you start
 
-- You need your 3 trained checkpoints (`fold*_axial.pt`, `fold*_coronal.pt`,
-  `fold*_sagittal.pt` — any filenames, see `checkpoints/README.md`).
+- You need your 3 trained checkpoints, converted with `python scripts/convert_checkpoints.py --src <folder with the
+  notebook's dice_bce__*__f0.best.pt files>` → `checkpoints/axoniq_dice_bce_{axial,coronal,sagittal}_f0.pt` +
+  `SHA256SUMS` (see `checkpoints/README.md`).
 - You need an `ANTHROPIC_API_KEY` (or `HF_TOKEN` as fallback).
 
 ## 1. Push this repo to GitHub
@@ -64,8 +65,8 @@ cd axoniq
 
 ```bash
 mkdir -p checkpoints
-# from your local machine:
-scp -i your-key.pem fold0_axial.pt fold0_coronal.pt fold0_sagittal.pt \
+# from your local machine (after running scripts/convert_checkpoints.py, which also writes SHA256SUMS):
+scp -i your-key.pem checkpoints/axoniq_dice_bce_*_f0.pt checkpoints/SHA256SUMS \
     ubuntu@<EC2_PUBLIC_IP>:~/axoniq/checkpoints/
 ```
 
@@ -85,7 +86,7 @@ Required (the app **refuses to start** without them in production):
   **Store a copy in a different place than the backups** (Secrets Manager, §A.3). Losing it = losing the data.
 - `ANTHROPIC_API_KEY`, `SMTP_EMAIL`, `SMTP_PASSWORD`
 - `DOMAIN`, `ACME_EMAIL`, `PUBLIC_BASE_URL` (HTTPS URL used in e-mailed reset links)
-- `MRI_CHECKPOINT_SHA256` — pin each checkpoint: `sha256sum checkpoints/*.pt > checkpoints/SHA256SUMS`
+- `MRI_CHECKPOINT_SHA256` — pin each checkpoint (`scripts/convert_checkpoints.py` already writes `checkpoints/SHA256SUMS`; or: `sha256sum checkpoints/*.pt > checkpoints/SHA256SUMS`)
   (the app refuses to start if a file's hash differs; checkpoints must also be loadable with
   `torch.load(weights_only=True)` — re-save any that contain numpy scalars as plain Python types).
 

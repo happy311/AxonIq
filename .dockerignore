@@ -33,3 +33,4 @@ checkpoints/*.pth
 !README_DEPLOY_AWS.md
 docker-compose*.yml
 Dockerfile*
+checkpoints/_replaced_*

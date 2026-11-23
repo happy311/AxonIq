@@ -3,7 +3,7 @@
 Build-time asset bake — run ONCE inside the Docker build (network available there), so the
 running container needs no outbound downloads and can have a read-only filesystem.
 
-Fetches: TemplateFlow MNI152NLin2009cAsym (template + GM/WM/CSF probseg), Harvard-Oxford +
+Fetches: TemplateFlow template from config.TEMPLATE_TF_NAME (MNI152NLin6Asym: T1w brain + GM/WM/CSF probseg), Harvard-Oxford +
 AAL atlases (nilearn), and the ANTsXNet brain-extraction network.
 
 Env (set by the Dockerfile): MRI_WORK_DIR, MRI_TEMPLATE_CACHE, MRI_ATLAS_DATASET_DIR, HOME

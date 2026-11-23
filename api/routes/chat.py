@@ -278,7 +278,7 @@ async def upload_nifti(
     current_user: dict = Depends(get_current_user),
 ):
     """
-    Upload a FLAIR NIfTI (.nii / .nii.gz) for analysis.
+    Upload a FLAIR scan for analysis: NIfTI (.nii / .nii.gz) or a .zip of DICOM slices.
 
     Hardening (in order): ownership → daily quota → 1 active job/user + bounded global queue →
     stream to a private 0600 file with a hard byte cap → gzip/NIfTI magic → sandboxed subprocess
@@ -311,10 +311,14 @@ async def upload_nifti(
         path, size = await stream_to_disk(flair, suffix)
         quick_magic_check(path, suffix)
         converted_slices = 0
+        dicom_note = None
         if suffix == ".zip":                                  # DICOM series → one NIfTI volume
             from api.mri_engine.upload_security import convert_dicom_zip_in_sandbox
-            path, converted_slices = await convert_dicom_zip_in_sandbox(path)   # zip deleted on success
+            path, converted_slices, dinfo = await convert_dicom_zip_in_sandbox(path)   # zip deleted on success
             suffix, size = ".nii.gz", os.path.getsize(path)
+            if dinfo["series_in_zip"] > 1 and not dinfo["flair_labelled"]:
+                dicom_note = (f"The zip contained {dinfo['series_in_zip']} image series and none was labelled FLAIR, "
+                              "so the largest one was analysed. For the most reliable result, upload only the FLAIR series.")
         await validate_in_sandbox(path)
         from api.database import count_scans
         from api.core.config import MRI_STORE_MAX_PER_USER
@@ -349,6 +353,7 @@ async def upload_nifti(
         "message":  "MRI file received. Analysis has started — poll /mri/status for progress.",
         "flair_mb": round(size / (1024 * 1024), 1),
         "converted_from_dicom_slices": converted_slices or None,
+        "dicom_note": dicom_note,
     }
 
 

@@ -15,6 +15,10 @@ keys the training pipeline writes:
       "fold":                     int (optional, metadata only),
       "validation_fold_dice":     float (optional, metadata only),
     }
+Checkpoints straight from the training notebook (bare state_dicts named
+dice_bce__<orientation>__f0.best.pt) are converted to this format by
+scripts/convert_checkpoints.py, which also writes the SHA256SUMS pins.
+
 Filenames don't matter — orientation is read from inside the checkpoint, not
 parsed from the filename — so any 3 files named however you like will work
 as long as each one is the right shape and covers a distinct orientation.
@@ -30,7 +34,7 @@ from loguru import logger
 
 from api.mri_engine.config import (
     CHECKPOINT_DIR, CELL_MODALITIES, ORIENTATIONS, AXIS_FOR_ORIENTATION,
-    N_CHECKPOINTS_EXPECTED, DEVICE,
+    N_CHECKPOINTS_EXPECTED, DEVICE, STACK_HALF,
 )
 from api.mri_engine.model import build_model
 
@@ -102,6 +106,14 @@ def load_ensemble():
         # weights_only=True: the pickle is restricted to tensors/primitive containers, so a
         # tampered file cannot execute code. Bytes are hash-verified first (see read_verified).
         ckpt = torch.load(io.BytesIO(read_verified(ckpt_path, pins)), map_location=DEVICE, weights_only=True)
+        name = os.path.basename(ckpt_path)
+        if not isinstance(ckpt, dict):
+            raise CheckpointError(f"{name} is not a checkpoint dict (got {type(ckpt).__name__}).")
+        if "model_state" not in ckpt and any(str(k).startswith("base_model.") for k in ckpt):
+            raise CheckpointError(
+                f"{name} is a bare state_dict straight from the training notebook (e.g. dice_bce__axial__f0.best.pt). "
+                f"Convert it first: python scripts/convert_checkpoints.py --src <folder with the 3 .best.pt files> "
+                f"--out {CHECKPOINT_DIR}  (it wraps the weights with orientation/modalities and writes SHA256SUMS).")
         orientation = ckpt.get("orientation")
         if orientation not in ORIENTATIONS:
             logger.warning(
@@ -119,16 +131,22 @@ def load_ensemble():
         if orientation in by_orientation:
             raise CheckpointError(
                 f"Found more than one checkpoint for orientation={orientation!r} "
-                f"({os.path.basename(ckpt_paths[0])} and others). This build expects "
+                f"({by_orientation[orientation][4]} and {name}). This build expects "
                 f"exactly {N_CHECKPOINTS_EXPECTED} checkpoints total — one per "
                 f"orientation. Remove the extra file(s) from {CHECKPOINT_DIR}."
             )
 
-        model = build_model(in_channels=ckpt["in_channels"]).to(DEVICE)
-        model.load_state_dict(ckpt["model_state"])
+        expected_ch = (2 * STACK_HALF + 1) * len(CELL_MODALITIES)
+        if ckpt.get("in_channels") != expected_ch:
+            raise CheckpointError(
+                f"{name} has in_channels={ckpt.get('in_channels')} but the pipeline feeds {expected_ch} "
+                f"(2*STACK_HALF+1 = {2 * STACK_HALF + 1} slices x {len(CELL_MODALITIES)} modality). "
+                f"The checkpoint was trained with a different slice-stack depth.")
+        model = build_model(in_channels=ckpt["in_channels"], pretrained=False).to(DEVICE)   # no ImageNet download
+        model.load_state_dict(ckpt["model_state"], strict=True)
         model.eval()
         by_orientation[orientation] = (
-            model, AXIS_FOR_ORIENTATION[orientation], orientation, ckpt.get("fold"),
+            model, AXIS_FOR_ORIENTATION[orientation], orientation, ckpt.get("fold"), name,
         )
         dice = ckpt.get("validation_fold_dice")
         dice_str = f"{dice:.4f}" if isinstance(dice, float) else "n/a"
@@ -145,6 +163,6 @@ def load_ensemble():
             f"for {ORIENTATIONS} — in {CHECKPOINT_DIR}."
         )
 
-    loaded = [by_orientation[o] for o in ORIENTATIONS]
+    loaded = [by_orientation[o][:4] for o in ORIENTATIONS]          # (model, axis, orientation, fold)
     logger.info("[MRI Checkpoints] {} models loaded (one per orientation).", len(loaded))
     return loaded

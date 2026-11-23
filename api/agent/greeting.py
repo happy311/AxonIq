@@ -171,7 +171,7 @@ def greeting_response(
                 "Hello! I'm still here. Based on our conversation so far, "
                 "the next step is for you to share your MRI results.\n\n"
                 "If you have a written report from your radiologist, please paste it here. "
-                "If you have a scan file (.nii.gz), you can upload it. "
+                "If you have the scan itself (a .nii / .nii.gz file, or a .zip of DICOM slices), you can upload it. "
                 "If you haven't had a scan yet, please ask your doctor for a "
                 "Brain and Spinal Cord MRI with and without contrast."
             )

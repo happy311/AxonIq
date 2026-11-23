@@ -29,3 +29,6 @@ backups/
 *.enc
 checkpoints/SHA256SUMS.local
 .pytest_cache/
+
+# converter moves older checkpoints here (--replace)
+checkpoints/_replaced_*/

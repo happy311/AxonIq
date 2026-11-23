@@ -1,58 +1,81 @@
 # checkpoints/
 
-Drop your **3** trained model checkpoints in this folder — one per slice
-orientation (axial, coronal, sagittal). Nothing else needs to change; the
-loader (`api/mri_engine/checkpoints.py`) reads the orientation from *inside*
-each file, not from its filename, so any 3 filenames work as long as each
-checkpoint is one of the 3 orientations and none repeats.
+The app loads **3** model checkpoints from this folder — one per slice orientation (axial, coronal, sagittal) — and
+refuses to start if any file's SHA-256 is not pinned in `SHA256SUMS`.
 
-Example:
+The weights are **not** in the repo (`*.pt` is git-ignored). Put them here as described below.
+
+## Current model: stage 1, Dice + BCE, fold 0
+
+Trained with `training/02_train_stage1_dice_bce.ipynb` on data from
+`training/01_preprocessing_v2_flair_only.ipynb` (cell `stage1_flair__affine_n4on`). The notebook leaves, per orientation,
+a **bare `state_dict`**:
+
+```
+dice_bce__axial__f0.best.pt     dice_bce__axial__f0.done.json
+dice_bce__coronal__f0.best.pt   dice_bce__coronal__f0.done.json
+dice_bce__sagittal__f0.best.pt  dice_bce__sagittal__f0.done.json
+```
+
+Convert them (this checks they really are the app's architecture, wraps them with orientation/modality metadata and
+writes the SHA-256 pins):
+
+```bash
+python scripts/convert_checkpoints.py --src /path/to/folder/with/the/3/best.pt/files
+#   --out checkpoints   (default)      --config dice_bce (default)      --fold 0 (default)
+#   --replace           move any older *.pt in --out aside instead of refusing
+```
+
+Result:
+
 ```
 checkpoints/
-├── fold0_axial.pt
-├── fold0_coronal.pt
-└── fold0_sagittal.pt
+├── axoniq_dice_bce_axial_f0.pt
+├── axoniq_dice_bce_coronal_f0.pt
+├── axoniq_dice_bce_sagittal_f0.pt
+└── SHA256SUMS
 ```
 
-## Expected file format
+If you copy the raw `*.best.pt` files here instead, startup fails with a message pointing at this script.
 
-Each `.pt` file must be a `torch.save()`'d dict with these keys (this is the
-same format the training notebooks already write):
+## Format the loader expects (what the converter writes)
 
 ```python
 {
-    "model_state":          <state_dict for the smp.Unet resnet34+SCSE architecture>,
+    "model_state":          <state_dict of build_model(7): smp.Unet resnet34 + SCSE, wrapped in PaddedUnetWrapper>,
     "orientation":           "axial" | "coronal" | "sagittal",
-    "modalities":             ["FLAIR"],
-    "in_channels":            7,          # (2 * STACK_HALF + 1) for FLAIR-only
-    "fold":                   0,          # optional, metadata only
-    "validation_fold_dice":   0.42,       # optional, metadata only
+    "modalities":            ["FLAIR"],      # must equal config.CELL_MODALITIES
+    "in_channels":           7,              # 2*STACK_HALF+1 slices; must equal what the pipeline feeds
+    "fold": 0, "validation_fold_dice": 0.64, "best_epoch": 16, "config_name": "dice_bce",   # metadata
 }
 ```
 
-- **`modalities` must be exactly `["FLAIR"]`** — this deployment is FLAIR-only,
-  same as the original server. A checkpoint trained on a different modality
-  set will be rejected at startup with a clear error.
-- **Exactly one checkpoint per orientation is required.** Fewer than 3, more
-  than 3, or two files claiming the same orientation will fail startup with
-  a message telling you exactly what's missing/duplicated.
+Exactly one checkpoint per orientation; a missing, duplicated, wrong-modality or wrong-`in_channels` file fails startup
+with an explicit message. Check `GET /health` → `mri_engine.ready` / `init_error`.
 
-## Where to get 3 checkpoints from a bigger fold×orientation set
+## Weights and preprocessing go together
 
-If your training notebooks saved a full fold×orientation grid (e.g.
-`fold0_axial.pt` … `fold4_sagittal.pt`), just pick your best fold for each
-orientation (e.g. by `validation_fold_dice`) and copy only those 3 files
-here — the app doesn't need the rest.
+These weights expect the preprocessing in `api/mri_engine/preprocessing.py` (N4 → native-space FLAIR brain extraction →
+**Affine** registration to **MNI152NLin6Asym** → brain mask → percentile clip → WhiteStripe → mask again → crop/pad to
+182×218×182). Swapping in weights trained on different preprocessing (e.g. SyN, or the old MNI152NLin2009cAsym grid)
+needs the matching change there. `tests/test_mri_preprocessing.py` checks the app against a frozen copy of the
+notebook's functions.
 
-## After adding the files
+## Verify on a real scan
 
-Startup logs will show either:
+```bash
+python scripts/check_parity.py --scan some_flair.nii.gz               # runs the app's preprocessing, prints QC
+python scripts/check_parity.py --scan some_flair.nii.gz --reference ref.npy   # + compares with the notebook's output
+python scripts/check_parity.py --scan some_flair.nii.gz --predict     # + runs the 3-model ensemble
 ```
-[MRI Checkpoints] loaded fold0_axial.pt (orientation=axial, fold=0, val_dice=0.4123)
-[MRI Checkpoints] loaded fold0_coronal.pt (orientation=coronal, fold=0, val_dice=0.3987)
-[MRI Checkpoints] loaded fold0_sagittal.pt (orientation=sagittal, fold=0, val_dice=0.4056)
-[MRI Engine] Ready — 3 models loaded, CPU-only.
-```
-or a startup error telling you exactly what's wrong. Check `GET /health` on
-the running app — the `mri_engine` block reports `ready: true/false` and any
-`init_error`.
+(See the script's `--help` for how to produce `ref.npy` from the notebook.)
+
+## Reported limits (training notebook, fold 0, threshold 0.5, min lesion 10 voxels)
+
+| | volume Dice | lesion sensitivity | small-lesion (<15 vox) sensitivity |
+|---|---|---|---|
+| internal validation | 0.689 | 0.68 | 0.24 |
+| external (Open MS) | 0.586 | 0.29 | 0.07 |
+
+The app prints these limits in every MRI report (`MODEL_VALIDATION` in `api/mri_engine/config.py` — update it when the
+weights change), because lesion counts from this model are likely underestimates.

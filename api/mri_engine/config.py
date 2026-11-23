@@ -77,7 +77,9 @@ ATLAS_DATASET_DIR = os.environ.get(
 )
 
 # ── Model / ensemble ──────────────────────────────────────────────────────────
-CELL_NAME = os.environ.get("MRI_CELL_NAME", "stage1_flair__syn_n4on")   # metadata only, shown in reports
+# Training "cell" the weights came from (preprocessing notebook v2 grid). METADATA ONLY: it is shown in reports and
+# checked nowhere. The deployed preprocessing below MUST match it: Affine registration + N4 on (stage 1 anchor).
+CELL_NAME = os.environ.get("MRI_CELL_NAME", "stage1_flair__affine_n4on")
 CELL_MODALITIES = ["FLAIR"]
 ORIENTATIONS = ["axial", "coronal", "sagittal"]
 AXIS_FOR_ORIENTATION = {"axial": 2, "coronal": 1, "sagittal": 0}
@@ -89,9 +91,22 @@ TARGET_SHAPE = (182, 218, 182)   # MNI152 1mm grid
 CLIP_PCT = (0.5, 99.5)
 
 TEMPLATE_MODALITY = "FLAIR"
-REG_TYPE_OF_TRANSFORM = "SyN"
-TEMPLATE_TF_NAME = "MNI152NLin2009cAsym"
+# Registration of the (skull-stripped, N4-corrected) FLAIR to the template. The model was trained on AFFINE-registered
+# data (training notebook cell "stage1_flair__affine_n4on"; MSLesSeg ships already in template space) — do not change
+# this without retraining.
+REG_TYPE_OF_TRANSFORM = "Affine"
+# FSL-style MNI152 1 mm grid, 182x218x182 — the grid MSLesSeg ships in and the one the training notebook auto-selected
+# ("MNI152NLin6Asym ... grid_match=True"; MNI152NLin2009cAsym is 193x229x193 and did NOT match).
+TEMPLATE_TF_NAME = "MNI152NLin6Asym"
 TEMPLATE_RES_MM = 1
+# A scan counts as "already in template space" (registration skipped, resample only) only if its grid really coincides
+# with the template's: same shape AND physical bounding box within this tolerance. Shape alone is not enough.
+GRID_MATCH_TOL_MM = 2.0
+
+# N4 parameters used at training time (preprocessing notebook N4_PARAMS) — deployment must pass the same ones.
+N4_PARAMS = dict(fitting_levels=4, iters_per_level=50, shrink_factor=4, convergence_threshold=0.001)
+# A brain-extraction result is flagged (strip_ok=False) when the brain volume is outside this range, in litres.
+BRAIN_VOLUME_L_RANGE = (0.8, 2.2)
 
 SKULLSTRIP_PROB_THRESH = 0.5
 SKULLSTRIP_ATTEMPTS = 2
@@ -107,13 +122,31 @@ MIN_COMPONENT_VOXELS = 10   # connected components smaller than this are treated
 # ══════════════════════════════════════════════════════════════════════════
 NORMALIZE_METHOD = "whitestripe"
 
+# Chain (identical to the training notebook's _chain_core, FLAIR only):
+#   N4 -> FLAIR brain extraction in NATIVE space -> affine registration of the stripped FLAIR to the template
+#   (or resample only when already on the template grid) -> multiply by the warped brain mask -> percentile clip
+#   (inside the brain) -> WhiteStripe -> multiply by the mask again (background = 0) -> crop/pad.
+# These flags are documentation of that chain; they are NOT switches (turning one off makes the input differ from
+# what the weights were trained on).
 PREPROCESS_STEPS_BASE = {
     "n4_bias_correction":  True,
-    "brain_mask_multiply": False,
-    "percentile_clip":     False,
+    "brain_mask_multiply": True,
+    "percentile_clip":     True,
     "intensity_normalize": True,
     "crop_or_pad":         True,
-    # "registration" and "skull_strip" are decided per-case at request time
+}
+
+# Reported alongside every result (see postprocess.build_report). Source: training notebook "train-last", fold 0,
+# dice_bce, threshold 0.5, min lesion size 10 voxels. UPDATE THESE when the weights change.
+MODEL_VALIDATION = {
+    "loss": "dice_bce",
+    "internal_volume_dice": 0.689,
+    "internal_lesion_sensitivity": 0.684,
+    "internal_small_lesion_sensitivity": 0.239,   # lesions < 15 voxels
+    "external_dataset": "Open MS (held out)",
+    "external_volume_dice": 0.586,
+    "external_lesion_sensitivity": 0.288,
+    "external_small_lesion_sensitivity": 0.068,
 }
 
 # ── MS-style lesion-location zones ───────────────────────────────────────────

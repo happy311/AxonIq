@@ -3,7 +3,7 @@
  *
  * System design:
  *  - sendMessage() handles normal text chat
- *  - uploadMri() handles .nii.gz file upload → then triggers a chat message
+ *  - uploadMri() handles .nii / .nii.gz / DICOM-zip file upload → then triggers a chat message
  *  - No risk panel, no tier display — backend classification is internal
  */
 
@@ -416,6 +416,7 @@ async function submitMriPair() {
 
     progressBubble.querySelector('.bubble').innerHTML =
       `✅ MRI file uploaded (FLAIR ${data.flair_mb} MB${data.converted_from_dicom_slices ? ', converted from ' + Number(data.converted_from_dicom_slices) + ' DICOM slices' : ''}).<br>` +
+      (data.dicom_note ? `⚠️ ${escapeHtml(String(data.dicom_note))}<br>` : '') +
       `🔬 MRI is being analysed — this may take <strong>10–20 minutes</strong>.<br>` +
       `<em>Chat is locked — it will resume automatically when the result arrives.</em>`;
 
