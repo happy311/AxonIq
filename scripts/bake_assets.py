@@ -2,9 +2,12 @@
 """
 Build-time asset bake — run ONCE inside the Docker build (network available there), so the
 running container needs no outbound downloads and can have a read-only filesystem.
-
-Fetches: TemplateFlow template from config.TEMPLATE_TF_NAME (MNI152NLin6Asym: T1w brain + GM/WM/CSF probseg), Harvard-Oxford +
-AAL atlases (nilearn), and the ANTsXNet brain-extraction network.
+Fetches:
+- TemplateFlow reference template
+- TemplateFlow tissue maps when available
+- Generated tissue estimates when TemplateFlow maps are unavailable
+- Harvard-Oxford and AAL atlases
+- ANTsXNet brain-extraction network
 
 Env (set by the Dockerfile): MRI_WORK_DIR, MRI_TEMPLATE_CACHE, MRI_ATLAS_DATASET_DIR, HOME
 """
@@ -22,9 +25,34 @@ print("[bake] TemplateFlow →", C.TEMPLATE_CACHE)
 from api.mri_engine.atlas import _get_tissue_probseg        # noqa: E402
 from api.mri_engine.preprocessing import load_icbm152_template  # noqa: E402
 
-load_icbm152_template(C.TEMPLATE_TF_NAME, C.TEMPLATE_RES_MM)
+template = load_icbm152_template(
+    C.TEMPLATE_TF_NAME,
+    C.TEMPLATE_RES_MM
+)
+
+from api.mri_engine.atlas import generate_tissue_probsegs_from_template
+
+# Generate only missing maps; preserve TemplateFlow maps if available.
+generate_tissue_probsegs_from_template(template)
+
+# Final validation: every required map must be readable.
 for label in ("GM", "WM", "CSF"):
-    _get_tissue_probseg(C.TEMPLATE_TF_NAME, C.TEMPLATE_RES_MM, label)
+    arr = _get_tissue_probseg(
+        C.TEMPLATE_TF_NAME,
+        C.TEMPLATE_RES_MM,
+        label
+    )
+
+    if arr.shape != template.shape:
+        raise RuntimeError(
+            f"{label} tissue map shape mismatch: "
+            f"{arr.shape} vs {template.shape}"
+        )
+
+    print(
+        f"[bake] {label}: shape={arr.shape}, "
+        f"nonzero={(arr > 0).sum()}"
+    )
 
 print("[bake] atlases →", C.ATLAS_DATASET_DIR)
 os.makedirs(C.ATLAS_DATASET_DIR, exist_ok=True)

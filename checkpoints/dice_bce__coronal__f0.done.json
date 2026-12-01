@@ -1,0 +1,1 @@
+{"config_name": "dice_bce", "orientation": "coronal", "fold": 0, "best_val_volume_dice": 0.6444061101444892, "best_epoch": 23, "epochs_run": 30, "train_seconds": 32950, "arch": "smp_unet_resnet34_scse_imagenet", "loss": {"dice_weight": 0.7, "bce_weight": 0.3}, "neg_to_pos": 4, "augment": true, "split_hash": "03ffcbae2516"}

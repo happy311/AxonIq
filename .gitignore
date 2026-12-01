@@ -32,3 +32,4 @@ checkpoints/SHA256SUMS.local
 
 # converter moves older checkpoints here (--replace)
 checkpoints/_replaced_*/
+checkpoints_backup/
