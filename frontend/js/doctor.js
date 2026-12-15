@@ -10,6 +10,7 @@ const num = v => (Number.isFinite(Number(v)) ? Number(v) : 0);
 let patients = [];
 let assigned = [];
 let selected = null;
+let viewer = null;            // active AxonViewer instance (destroyed when leaving the viewer)
 
 function fmtDate(iso) {
   try { return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }); } catch { return String(iso); }
@@ -21,6 +22,8 @@ const ACTIONS = {
   docSignOut: () => docSignOut(),
   docSearch:  () => docSearch(),
   pickPatient: el => pickPatient(num(el.dataset.id), el.dataset.tab === 'mri' ? 'mri' : 'symptoms'),
+  downloadScan: el => downloadScan(num(el.dataset.id), el),
+  viewScan:     el => viewScan(num(el.dataset.id), num(el.dataset.patient)),
 };
 document.addEventListener('click', ev => {
   const el = ev.target.closest('[data-action]');
@@ -65,6 +68,7 @@ async function docSignOut() {
   document.getElementById('authOverlay').style.display = 'flex';
   document.getElementById('patientList').innerHTML = '';
   patients = []; assigned = []; selected = null;
+  if (viewer) { viewer.destroy(); viewer = null; }
   document.getElementById('assignedList').innerHTML = '';
 }
 
@@ -108,6 +112,7 @@ async function docSearch() {
 }
 
 async function pickPatient(id, tab) {
+  if (viewer) { viewer.destroy(); viewer = null; }
   selected = id;
   document.querySelectorAll('.user-item').forEach(el => el.classList.toggle('active', num(el.dataset.id) === id));
   const p = patients.find(x => x.id === id) || assigned.find(x => x.id === id);
@@ -156,6 +161,72 @@ function renderMri(scans) {
       <td>${s.tier ? `<span class="conclusion-tier tier-${cls(s.tier)}" style="font-size:11px;">${esc(String(s.tier).replace('_', ' '))}</span>` : '—'}
           <span style="font-size:12px;color:var(--muted)"> lesions ${s.lesion_count ?? '—'}</span></td>
       <td>${esc(fmtMB(s.size_bytes))}</td>
-      <td><a class="dl-btn" href="/doctor/mri/${num(s.id)}/download" download>⬇ DICOM (.zip)</a></td></tr>`).join('')}</tbody></table>
+      <td style="white-space:nowrap">
+        <button type="button" class="dl-btn" data-action="viewScan" data-id="${num(s.id)}" data-patient="${num(selected)}">👁 View</button>
+        <button type="button" class="dl-btn dl-alt" data-action="downloadScan" data-id="${num(s.id)}">⬇ DICOM (.zip)</button></td></tr>`).join('')}</tbody></table>
+    <div id="mriMsg" class="mri-msg" role="status"></div>
     <p class="hint">Downloads are DICOM series (converted from the patient's uploaded NIfTI, or from their DICOM zip after it was converted to NIfTI). Each download is logged.</p>`;
+}
+
+// ── DICOM zip download: fetch (cookie + visible errors) instead of a bare link that fails silently ──
+function setMriMsg(text, isError) {
+  const m = document.getElementById('mriMsg');
+  if (!m) return;
+  m.textContent = text || '';
+  m.className = 'mri-msg' + (text ? (isError ? ' err' : ' ok') : '');
+}
+
+async function downloadScan(id, btn) {
+  if (btn.disabled) return;
+  const label = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Preparing…';
+  setMriMsg('Converting the scan to DICOM — large scans can take a minute…', false);
+  try {
+    const res = await authFetch(`/doctor/mri/${id}/download`);
+    if (res.status === 401) { docSignOut(); return; }
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(errorText(data, `Download failed (HTTP ${res.status})`));
+    }
+    const blob = await res.blob();
+    const m = /filename="?([^";]+)"?/i.exec(res.headers.get('Content-Disposition') || '');
+    const name = (m && m[1]) || `axoniq_scan${num(id)}_dicom.zip`;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    setMriMsg(`Downloaded ${name} (${fmtMB(blob.size)}).`, false);
+  } catch (e) {
+    setMriMsg(e.message || 'Download failed', true);
+  } finally {
+    btn.disabled = false; btn.textContent = label;
+  }
+}
+
+// ── Three-plane viewer ───────────────────────────────────────────────────────
+async function viewScan(id, patientId) {
+  if (!window.AxonViewer) { setMriMsg('Viewer script did not load — hard-refresh the page.', true); return; }
+  const main = document.getElementById('mainPanel');
+  if (viewer) { viewer.destroy(); viewer = null; }
+  main.innerHTML = '<div class="loading"><div class="spin"></div> Preparing scan for viewing…</div>';
+  const back = `<button type="button" class="export-btn" data-action="pickPatient" data-id="${num(patientId)}" data-tab="mri">← Back to scans</button>`;
+  try {
+    const res = await authFetch(`/doctor/mri/${id}/volume`);
+    if (res.status === 401) { docSignOut(); return; }
+    if (!res.ok) throw new Error(errorText(await res.json().catch(() => ({})), `Could not open scan (HTTP ${res.status})`));
+    const [nx, ny, nz] = (res.headers.get('X-Volume-Dims') || '').split(',').map(Number);
+    const [dx, dy, dz] = (res.headers.get('X-Volume-Spacing') || '1,1,1').split(',').map(Number);
+    const volume = new Uint8Array(await res.arrayBuffer());
+    if (!(nx > 0 && ny > 0 && nz > 0) || volume.length !== nx * ny * nz) throw new Error('The scan data was incomplete — please try again.');
+    main.innerHTML = `<div class="user-header"><div class="user-header-info"><h2>MRI viewer</h2>
+        <p>${num(nx)} × ${num(ny)} × ${num(nz)} voxels · ${esc(dx.toFixed(2))} × ${esc(dy.toFixed(2))} × ${esc(dz.toFixed(2))} mm</p></div>
+        <div class="user-stats">${back}
+        <button type="button" class="export-btn primary" style="margin-left:8px" data-action="downloadScan" data-id="${num(id)}">⬇ DICOM (.zip)</button></div></div>
+      <div id="mriMsg" class="mri-msg" role="status"></div>
+      <div id="viewerHost"></div>`;
+    viewer = window.AxonViewer.mount(document.getElementById('viewerHost'),
+      { volume, dims: { nx, ny, nz }, spacing: { dx, dy, dz } });
+  } catch (e) {
+    main.innerHTML = `<div style="color:var(--red);padding:20px">${esc(e.message)}</div>${back}`;
+  }
 }

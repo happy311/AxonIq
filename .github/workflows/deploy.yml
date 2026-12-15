@@ -1,0 +1,173 @@
+name: Test, build and deploy to AWS EC2
+
+# Pull requests → tests only.   Push to main / manual run → tests, build image, deploy.
+# No AWS keys are stored in GitHub: the workflow assumes an IAM role through GitHub's OIDC token,
+# and reaches the instance through AWS Systems Manager (no SSH, no inbound port 22).
+# One-time AWS + server setup: README_DEPLOY_GITHUB_ACTIONS.md
+#
+# Repository → Settings → Secrets and variables → Actions → *Variables* (not secrets):
+#   AWS_REGION        e.g. ap-south-1
+#   AWS_ROLE_ARN      arn:aws:iam::<account>:role/axoniq-github-deploy
+#   ECR_REPOSITORY    axoniq-api
+#   EC2_INSTANCE_ID   i-0123456789abcdef0
+#   APP_URL           (optional) https://your.domain  → post-deploy smoke test of /health
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two deployments at once; a newer push waits for the running one instead of cancelling it mid-rollout.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"          # same as the Dockerfile
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+      - name: Install test dependencies
+        run: pip install -r requirements-ci.txt
+      - name: Run test suite
+        # test_agent_live needs a real LLM key and network; everything else runs offline.
+        run: python -m pytest tests -q --ignore=tests/test_agent_live.py
+
+  build:
+    name: Build image → ECR
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write                      # OIDC → AWS
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space (the image holds torch, TensorFlow, ANTs and baked atlases)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          df -h /
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Compute image name
+        id: meta
+        run: |
+          REPO="${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}"
+          echo "repo=$REPO" >> "$GITHUB_OUTPUT"
+          echo "image=$REPO:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64           # change to linux/arm64 if the instance is Graviton (t4g/m7g)
+          push: true
+          provenance: false                # plain image manifest — keeps ECR + registry cache happy
+          tags: |
+            ${{ steps.meta.outputs.repo }}:${{ github.sha }}
+            ${{ steps.meta.outputs.repo }}:latest
+          # Layer cache lives in ECR itself (GitHub's 10 GB Actions cache is too small for this image).
+          cache-from: type=registry,ref=${{ steps.meta.outputs.repo }}:buildcache
+          cache-to: type=registry,ref=${{ steps.meta.outputs.repo }}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true
+
+  deploy:
+    name: Deploy to EC2 (SSM)
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+      IMAGE: ${{ needs.build.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Roll out on the instance
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          set -euo pipefail
+
+          # The compose file and deploy script travel with every release (base64 → no quoting problems);
+          # .env, checkpoints and all data stay on the server.
+          COMPOSE_B64="$(base64 -w0 docker-compose.yml)"
+          SCRIPT_B64="$(base64 -w0 deploy/remote_deploy.sh)"
+          REMOTE_CMD="set -e; install -d -m 755 /opt/axoniq; \
+          echo '${COMPOSE_B64}' | base64 -d > /opt/axoniq/docker-compose.yml; \
+          echo '${SCRIPT_B64}'  | base64 -d > /opt/axoniq/remote_deploy.sh; \
+          chmod 700 /opt/axoniq/remote_deploy.sh; \
+          /opt/axoniq/remote_deploy.sh '${IMAGE}' '${AWS_REGION}'"
+
+          jq -n --arg c "$REMOTE_CMD" '{commands: [$c], executionTimeout: ["1800"]}' > ssm-params.json
+
+          CMD_ID="$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --comment "axoniq ${GITHUB_SHA::7}" \
+            --parameters file://ssm-params.json \
+            --query Command.CommandId --output text)"
+          echo "SSM command: $CMD_ID"
+
+          STATUS="Pending"
+          for _ in $(seq 1 180); do                       # up to 30 min
+            sleep 10
+            STATUS="$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+                        --query Status --output text 2>/dev/null || echo Pending)"
+            case "$STATUS" in Success|Failed|Cancelled|TimedOut) break ;; esac
+          done
+
+          echo "=== instance output ==="
+          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+            --query StandardOutputContent --output text || true
+          echo "=== instance errors ==="
+          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+            --query StandardErrorContent --output text || true
+
+          {
+            echo "### Deploy ${STATUS}"
+            echo "- image: \`${IMAGE}\`"
+            echo "- instance: \`${INSTANCE_ID}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          [ "$STATUS" = "Success" ] || { echo "Deployment ended with status: $STATUS"; exit 1; }
+
+      - name: Smoke test /health
+        if: ${{ vars.APP_URL != '' }}
+        run: curl -fsS --retry 10 --retry-delay 6 --retry-connrefused "${{ vars.APP_URL }}/health"

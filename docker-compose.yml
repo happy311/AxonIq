@@ -8,7 +8,7 @@ name: axoniq
 services:
   api:
     build: { context: ., dockerfile: Dockerfile }
-    image: axoniq-api:local
+    image: ${AXONIQ_IMAGE:-axoniq-api:local}     # CI/CD sets AXONIQ_IMAGE to the ECR image; unset = local build as before
     restart: unless-stopped
     env_file: .env                          # secrets come from here (or Docker/Swarm secrets) — never baked in
     environment:

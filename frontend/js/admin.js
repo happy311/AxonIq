@@ -12,6 +12,7 @@
 const API = window.location.origin;
 let allUsers = [];
 let selectedUserId = null;
+let currentView = 'users';        // 'users' | 'doctors' | 'other' — decides what to refresh after an action
 const esc = escapeHtml;
 const cls = v => String(v ?? '').replace(/[^A-Za-z0-9_-]/g, '');
 
@@ -39,8 +40,9 @@ const ACTIONS = {
   showAllLogs:   () => showAllLogs(),
   showAudit:     () => showAudit(),
   showDoctors:   () => showDoctors(),
-  approveDoctor: el => reviewDoctor(num(el.dataset.id), 'approve'),
-  removeDoctor:  el => reviewDoctor(num(el.dataset.id), 'remove'),
+  approveDoctor:    el => reviewDoctor(num(el.dataset.id), 'approve'),
+  disapproveDoctor: el => reviewDoctor(num(el.dataset.id), 'remove'),     // 'remove' = the API verb for disapprove
+  deleteUser:       el => deleteUser(num(el.dataset.id)),
   selectUser:    el => selectUser(num(el.dataset.id)),
   showUserLogs:  el => showUserLogs(num(el.dataset.id)),
   resetPassword: el => resetPassword(num(el.dataset.id)),
@@ -133,28 +135,34 @@ async function refreshPendingBadge() {
   } catch { /* badge is cosmetic */ }
 }
 
+const STATUS_LABEL = { pending: 'pending', approved: 'approved', removed: 'disapproved' };
+
 async function showDoctors() {
+  currentView = 'doctors';
   const main = document.getElementById('mainPanel');
   main.innerHTML = '<div class="loading"><div class="spin"></div> Loading doctors…</div>';
   try {
     const res = await authFetch('/admin/doctors');
+    if (!res.ok) throw new Error(errorText(await res.json().catch(() => ({})), 'Could not load doctors (HTTP ' + res.status + ')'));
     const docs = (await res.json()).doctors || [];
     const row = d => {
       const st = cls(d.doctor_status);
-      const btns = (d.doctor_status !== 'approved'
-          ? `<button class="export-btn primary" data-action="approveDoctor" data-id="${num(d.id)}">${d.doctor_status === 'removed' ? 'Re-permit' : 'Permit'}</button>` : '')
-        + (d.doctor_status !== 'removed'
-          ? `<button class="export-btn" style="margin-left:6px;border-color:#FECACA;color:var(--red);" data-action="removeDoctor" data-id="${num(d.id)}">${d.doctor_status === 'pending' ? 'Reject' : 'Remove'}</button>` : '');
+      const id = num(d.id);
+      const approve = d.doctor_status !== 'approved'
+        ? `<button class="export-btn primary" data-action="approveDoctor" data-id="${id}">${d.doctor_status === 'removed' ? 'Re-approve' : 'Approve'}</button>` : '';
+      const disapprove = d.doctor_status !== 'removed'
+        ? `<button class="export-btn" style="margin-left:6px;border-color:#FECACA;color:var(--red);" data-action="disapproveDoctor" data-id="${id}">Disapprove</button>` : '';
+      const del = `<button class="export-btn" style="margin-left:6px;background:var(--red);border-color:var(--red);color:#fff;" data-action="deleteUser" data-id="${id}">🗑 Delete</button>`;
       return `<tr>
         <td><strong>${esc(d.username)}</strong><br><span style="color:var(--muted);font-size:12px">${esc(d.email)}</span></td>
         <td>${esc(d.doctor_license || '—')}<br><span style="color:var(--muted);font-size:12px">${esc(d.doctor_institution || '')}</span></td>
-        <td><span class="conclusion-tier doc-status-${st}">${esc(d.doctor_status || '')}</span></td>
+        <td><span class="conclusion-tier doc-status-${st}">${esc(STATUS_LABEL[d.doctor_status] || d.doctor_status || '')}</span></td>
         <td style="font-size:12px;color:var(--muted)">${esc(fmtDate(d.created_at))}${d.doctor_reviewed_by ? `<br>by ${esc(d.doctor_reviewed_by)}` : ''}</td>
         <td>${d.doctor_status === 'approved' ? num(d.assigned_count) : '—'}</td>
-        <td style="white-space:nowrap">${btns}</td></tr>`;
+        <td style="white-space:nowrap">${approve}${disapprove}${del}</td></tr>`;
     };
     main.innerHTML = `<h2 style="margin-bottom:6px">Doctor approvals</h2>
-      <p style="color:var(--muted);font-size:13px;margin-bottom:16px">Verify the licence number with your medical council before permitting. Removing a doctor ends their sessions immediately.</p>
+      <p style="color:var(--muted);font-size:13px;margin-bottom:16px">Verify the licence number with your medical council before approving. Disapproving a doctor ends their sessions immediately and hands their patients to other approved doctors. Deleting erases the account permanently.</p>
       ${docs.length ? `<table class="doc-table"><thead><tr><th>Doctor</th><th>Licence / institution</th><th>Status</th><th>Registered</th><th>Patients</th><th></th></tr></thead><tbody>${docs.map(row).join('')}</tbody></table>`
                     : '<div style="color:var(--muted);font-size:14px;padding:20px 0">No doctors have registered yet.</div>'}`;
   } catch (e) {
@@ -162,12 +170,39 @@ async function showDoctors() {
   }
 }
 
+// After any change, redraw whatever the admin is looking at (and the sidebar list / badge).
+async function refreshAfterChange() {
+  await loadDashboard();
+  if (currentView === 'doctors') await showDoctors();
+  else if (selectedUserId && allUsers.some(u => u.id === selectedUserId)) await selectUser(selectedUserId);
+  else document.getElementById('mainPanel').innerHTML =
+    '<div class="empty-state"><div class="icon">👤</div><p>Select a user from the sidebar to view their conversations</p></div>';
+}
+
 async function reviewDoctor(id, verb) {
-  if (verb === 'remove' && !window.confirm('Remove this doctor\'s access?')) return;
-  const res = await authFetch(`/admin/doctors/${id}/${verb}`, { method: 'POST' });
-  if (!res.ok) { window.alert('Action failed (' + res.status + ')'); return; }
-  await showDoctors();
-  refreshPendingBadge();
+  if (verb === 'remove' && !window.confirm('Disapprove this doctor?\n\nTheir access ends immediately and their patients are re-assigned to other approved doctors.')) return;
+  try {
+    const res = await authFetch(`/admin/doctors/${id}/${verb}`, { method: 'POST' });
+    if (!res.ok) throw new Error(errorText(await res.json().catch(() => ({})), 'Action failed (HTTP ' + res.status + ')'));
+  } catch (e) { window.alert('Error: ' + e.message); return; }
+  await refreshAfterChange();
+}
+
+async function deleteUser(id) {
+  const u = allUsers.find(x => x.id === id);
+  const who = u ? `${u.username} (${u.email})` : `user #${id}`;
+  const isDoc = u && u.role === 'doctor';
+  if (!window.confirm(`PERMANENTLY DELETE ${who}?\n\n` +
+      (isDoc ? 'The doctor account is erased and their patients are re-assigned to other approved doctors.\n\n'
+             : 'All of this patient\'s chats, MRI results and stored scans are erased.\n\n') +
+      'This cannot be undone.')) return;
+  try {
+    const res = await authFetch(`/admin/user/${id}`, { method: 'DELETE' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(errorText(data, 'Delete failed (HTTP ' + res.status + ')'));
+  } catch (e) { window.alert('Error: ' + e.message); return; }
+  if (selectedUserId === id) selectedUserId = null;
+  await refreshAfterChange();
 }
 
 function renderUserList(users) {
@@ -192,6 +227,7 @@ async function selectUser(id) {
   const u = allUsers.find(x => x.id === id);
   if (!u) return;
   selectedUserId = id;
+  currentView = 'users';
   document.querySelectorAll('.user-item').forEach(el => el.classList.toggle('active', num(el.dataset.id) === id));
 
   const main = document.getElementById('mainPanel');
@@ -214,6 +250,7 @@ async function selectUser(id) {
           <button class="export-btn" style="margin-left:4px;border-color:#FECACA;color:var(--red);" data-action="resetPassword" data-id="${num(id)}">🔑 Send reset link</button>
         </div>
       </div>
+      ${accountControls(u)}
       <div class="export-bar">
         <button class="export-btn primary" data-action="exportCSV" data-id="${num(id)}">⬇ Export CSV</button>
         <button class="export-btn" data-action="exportJSON" data-id="${num(id)}">⬇ Export JSON</button>
@@ -227,6 +264,23 @@ async function selectUser(id) {
   } catch (e) {
     main.innerHTML = `<div style="color:var(--red);padding:20px">Error loading sessions: ${esc(e.message)}</div>`;
   }
+}
+
+// Doctor approval + delete controls shown at the top of a user's page (admins can't be deleted).
+function accountControls(u) {
+  const id = num(u.id);
+  const isAdmin = !!u.is_admin || u.role === 'admin';
+  const parts = [];
+  if (u.role === 'doctor') {
+    parts.push(`<span class="conclusion-tier doc-status-${cls(u.doctor_status)}">Doctor · ${esc(STATUS_LABEL[u.doctor_status] || u.doctor_status || '')}</span>`);
+    if (u.doctor_status !== 'approved')
+      parts.push(`<button class="export-btn primary" data-action="approveDoctor" data-id="${id}">${u.doctor_status === 'removed' ? 'Re-approve' : 'Approve'}</button>`);
+    if (u.doctor_status !== 'removed')
+      parts.push(`<button class="export-btn" style="border-color:#FECACA;color:var(--red);" data-action="disapproveDoctor" data-id="${id}">Disapprove</button>`);
+  }
+  if (isAdmin) parts.push('<span style="font-size:12px;color:var(--muted)">Administrator account — cannot be deleted here.</span>');
+  else parts.push(`<button class="export-btn" style="background:var(--red);border-color:var(--red);color:#fff;" data-action="deleteUser" data-id="${id}">🗑 Delete ${u.role === 'doctor' ? 'doctor' : 'user'} account</button>`);
+  return `<div class="export-bar" style="gap:8px;flex-wrap:wrap;">${parts.join('')}</div>`;
 }
 
 function renderSessionCard(s, idx) {
@@ -324,7 +378,7 @@ function download(filename, content, type) {
 
 // ── Logs / audit ──────────────────────────────────────────────────────────────
 async function showAllLogs() {
-  selectedUserId = null;
+  selectedUserId = null; currentView = 'other';
   document.querySelectorAll('.user-item').forEach(el => el.classList.remove('active'));
   const main = document.getElementById('mainPanel');
   main.innerHTML = `<div class="loading"><div class="spin"></div> Loading logs…</div>`;
@@ -371,7 +425,7 @@ function renderLogsTable(container, logs, title) {
 }
 
 async function showAudit() {
-  selectedUserId = null;
+  selectedUserId = null; currentView = 'other';
   document.querySelectorAll('.user-item').forEach(el => el.classList.remove('active'));
   const main = document.getElementById('mainPanel');
   main.innerHTML = `<div class="loading"><div class="spin"></div> Loading audit trail…</div>`;

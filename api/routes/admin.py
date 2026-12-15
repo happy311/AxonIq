@@ -6,7 +6,9 @@ is itself an audited action.
 
 No `from __future__ import annotations` (FastAPI).
 """
+import asyncio
 import secrets
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from loguru import logger
@@ -146,3 +148,32 @@ async def approve_doctor(user_id: int, request: Request, admin=Depends(require_a
 async def remove_doctor(user_id: int, request: Request, admin=Depends(require_admin)):
     """Remove a doctor's access (also rejects a pending request). Live sessions die immediately."""
     return _review(user_id, "removed", request, admin, "ADMIN_REMOVE_DOCTOR")
+
+
+# ── Delete an account (patient or doctor) ─────────────────────────────────────
+
+@router.delete("/user/{user_id}")
+async def delete_user_account(user_id: int, request: Request, admin=Depends(require_admin)):
+    """Permanently erase a patient or doctor account and everything attached to it (chats, MRI results,
+    stored scans, assignments, logs). Administrators cannot be deleted here — not even by themselves —
+    so the system can never be left without one. A deleted doctor's patients go back into the pool and
+    are re-assigned to the remaining approved doctors."""
+    from api.database import get_user_by_id, delete_user_everything, assign_unassigned
+    u = get_user_by_id(user_id)
+    if not u:
+        raise HTTPException(status_code=404, detail="User not found")
+    if u["id"] == admin["id"]:
+        raise HTTPException(status_code=400, detail="You cannot delete your own account here.")
+    if u.get("is_admin") or u.get("role") == "admin" or u.get("env_managed"):
+        raise HTTPException(status_code=400, detail="Administrator accounts cannot be deleted.")
+    was_doctor = u.get("role") == "doctor"
+    _audit(admin, request, "ADMIN_DELETE_DOCTOR" if was_doctor else "ADMIN_DELETE_USER", f"user:{user_id}")
+    files = await asyncio.to_thread(delete_user_everything, user_id)
+    for f in files:
+        try:
+            Path(f).unlink(missing_ok=True)
+        except OSError:
+            pass
+    moved = await asyncio.to_thread(assign_unassigned) if was_doctor else 0
+    logger.info("[admin] user id={} erased by admin id={}", user_id, admin["id"])
+    return {"deleted": True, "user_id": user_id, "role": u.get("role"), "patients_reassigned": moved}

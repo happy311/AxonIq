@@ -5,6 +5,7 @@ AxonIQ — Doctor routes. Every endpoint requires an ADMIN-APPROVED doctor accou
   GET /doctor/patients/{id}/symptoms    per-session symptom picture (tier, symptoms, McDonald, MRI summary)
   GET /doctor/patients/{id}/mri         list of stored scans
   GET /doctor/mri/{scan_id}/download    DICOM zip of the scan
+  GET /doctor/mri/{scan_id}/volume      8-bit volume (gzip) for the axial/coronal/sagittal viewer
 
 Every access is written to the append-only admin_audit table BEFORE data is returned;
 if the audit write fails the request is refused. Chat transcripts are NOT exposed to doctors.
@@ -16,7 +17,7 @@ import tempfile
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from loguru import logger
 from starlette.background import BackgroundTask
 
@@ -127,3 +128,30 @@ async def download_mri(scan_id: int, request: Request, doc=Depends(require_docto
     return FileResponse(zpath, media_type="application/zip",
                         filename=f"axoniq_patient{scan['user_id']}_scan{scan_id}_dicom.zip",
                         headers={"Cache-Control": "no-store"}, background=BackgroundTask(_rm, zpath))
+
+
+@router.get("/mri/{scan_id}/volume")
+@limiter.limit("30/minute")
+async def mri_viewer_volume(scan_id: int, request: Request, doc=Depends(require_doctor)):
+    """Raw 8-bit RAS+ volume (gzip, i-fastest) for the in-browser viewer. Dimensions/spacing travel in
+    X-Volume-Dims / X-Volume-Spacing. Audited like a download, because the doctor sees the images."""
+    from api.database import get_scan, get_patient
+    from api.mri_engine.viewer_volume import make_viewer_payload_from_stored
+    scan = get_scan(scan_id)
+    if not scan or not get_patient(scan["user_id"]) or not os.path.isfile(scan["file_path"]):
+        raise HTTPException(status_code=404, detail="Scan not found")
+    ratelimit.enforce(f"docview:{doc['id']}", 60, 3600, detail="Viewer limit reached — try again later.")
+    _audit(doc, request, "DOCTOR_VIEW_MRI", f"scan:{scan_id} patient:{scan['user_id']}")
+    try:
+        payload, dims, spacing = await asyncio.to_thread(
+            make_viewer_payload_from_stored, scan["file_path"], scan.get("suffix") or ".nii.gz",
+            str(MRI_STORE_DIR.parent / "dicom_tmp"))
+    except Exception as e:
+        logger.opt(exception=e).error("[doctor] viewer volume failed for scan {}", scan_id)
+        raise HTTPException(status_code=500, detail="Could not prepare the scan for viewing.")
+    return Response(content=payload, media_type="application/octet-stream", headers={
+        "Content-Encoding": "gzip",
+        "X-Volume-Dims": ",".join(str(int(d)) for d in dims),
+        "X-Volume-Spacing": ",".join(f"{float(x):.4f}" for x in spacing),
+        "Cache-Control": "no-store",
+    })
